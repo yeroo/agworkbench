@@ -4374,6 +4374,15 @@ class ExclusiveGroup(unittest.TestCase):
         with patch.object(q.Store, 'running', return_value=True):
             self.assertIsNone(q.exclusive_wait(me, 'rust', mine))
 
+    def test_a_front_pin_goes_ahead_of_older_unpinned_members_elsewhere(self):
+        pinned = dict(self.member(1, 'pending', 'P0', '2026-12-01T12:00:00Z'), front=1)
+        me = self.queue('looksy', [pinned])
+        older = self.member(2, 'pending', 'P0', '2026-12-01T09:00:00Z')
+        other = self.queue('folksy', [older])
+        with patch.object(q.Store, 'running', return_value=True):
+            self.assertIsNone(q.exclusive_wait(me, 'rust', pinned))
+            self.assertIn('looksy#1', q.exclusive_wait(other, 'rust', older))
+
     def test_unreadable_neighbour_is_skipped(self):
         me = self.queue('folksy', [self.member(1, 'pending')])
         (self.dir / 'broken.linux.json').write_text('{not json')

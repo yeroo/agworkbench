@@ -892,9 +892,11 @@ def exclusive_wait(path, group, best):
     a group run one member at a time between them (the owner's rule, 2026-12-01: the heavy Rust suite builds one at
     a time). A member of another queue in the group that is launching, active or has its PR open holds the group;
     a blocked one does not. While the group is free, a queue whose worker runs and whose best pending member ranks
-    ahead of `best` (priority, then the older issue: `admission_key` without front pins) goes first."""
-    rank = lambda m: (triage.RANK.get(m.get('priority'), 2), m.get('createdAt') is None, m.get('createdAt') or '',
-                      m.get('since') or 0)
+    ahead of `best` goes first: a member pinned to its queue's front (`conductor.py front`) ahead of any unpinned
+    one, then priority, then the older issue (2026-12-01: a P0 fix pinned in one queue must not wait behind every
+    older P0 of the others)."""
+    rank = lambda m: (0 if m.get('front') else 1, m.get('front') or 0, triage.RANK.get(m.get('priority'), 2),
+                      m.get('createdAt') is None, m.get('createdAt') or '', m.get('since') or 0)
     ahead = None
     for other in sorted(Path(path).parent.glob('*.json')):
         if other.resolve() == Path(path).resolve():
