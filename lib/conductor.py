@@ -801,6 +801,9 @@ class Store:
                 raise ValueError('invalid launchBackoff')
             if data.get('launchPaused') is not None and not isinstance(data['launchPaused'], str):
                 raise ValueError('invalid launchPaused')
+            if data.get('exclusiveGroup') is not None and not (
+                    isinstance(data['exclusiveGroup'], str) and EXCLUSIVE_GROUP.fullmatch(data['exclusiveGroup'])):
+                raise ValueError('invalid exclusiveGroup')
             if (not isinstance(data['config'], str) or not Path(data['config']).is_absolute() or
                     type(data['yes']) is not bool or not isinstance(data['members'], list) or
                     not valid_watch(data)):
@@ -878,6 +881,39 @@ def admission_key(m):
     front = m.get('front') or 0
     return (0 if front else 1, front, triage.RANK.get(m.get('priority'), 2), created is None, created or '',
             m.get('since') or 0, m['number'])
+
+
+EXCLUSIVE_BUSY = ('launching', 'active', 'pr-open')
+EXCLUSIVE_GROUP = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
+
+
+def exclusive_wait(path, group, best):
+    """Why this queue must not admit now under its `exclusiveGroup`, or None. The queues in one folder that share
+    a group run one member at a time between them (the owner's rule, 2026-12-01: the heavy Rust suite builds one at
+    a time). A member of another queue in the group that is launching, active or has its PR open holds the group;
+    a blocked one does not. While the group is free, a queue whose worker runs and whose best pending member ranks
+    ahead of `best` (priority, then the older issue: `admission_key` without front pins) goes first."""
+    rank = lambda m: (triage.RANK.get(m.get('priority'), 2), m.get('createdAt') is None, m.get('createdAt') or '',
+                      m.get('since') or 0)
+    ahead = None
+    for other in sorted(Path(path).parent.glob('*.json')):
+        if other.resolve() == Path(path).resolve():
+            continue
+        try:
+            data = read_json(other)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get('exclusiveGroup') != group or not isinstance(data.get('members'), list):
+            continue
+        busy = next((m for m in data['members'] if m.get('state') in EXCLUSIVE_BUSY), None)
+        if busy:
+            return f"{group}: {data.get('repo')}#{busy['number']} is {busy['state']}"
+        pending = [m for m in data['members'] if m.get('state') == 'pending']
+        if pending and best is not None and ahead is None:
+            first = min(pending, key=rank)
+            if rank(first) < rank(best) and Store(other).running():
+                ahead = f"{group}: {data.get('repo')}#{first['number']} ({first.get('priority')}) goes first"
+    return ahead
 
 
 def set_front(path, numbers, clear=False):
@@ -2163,9 +2199,13 @@ class Worker:
         self.record_outcomes()
         launches = []
         orphan_timeouts = []
-        config = self.store.load()['config']
+        saved = self.store.load()
+        config, group = saved['config'], saved.get('exclusiveGroup')
         disk, ram = self.disk_pause(config), self.ram_pause(config)
-        with self.store.transaction() as data:
+        # The group's lock is taken before this queue's state lock, by every queue in the group, so two
+        # queues never both see the group free and admit in the same moment.
+        group_lock = Lock(self.store.path.parent / f'.exclusive-{group}.lock', 30) if group else contextlib.nullcontext()
+        with group_lock, self.store.transaction() as data:
             self.collect_tool_limits(data)
             route, tools = route_entry(data)
             # A member waiting out a usage limit keeps its slot, and nobody new starts meanwhile (#77).
@@ -2199,7 +2239,16 @@ class Worker:
                 if preferred:
                     pending.remove(preferred)
                     pending.insert(0, preferred)
+            own_pr = next((m for m in data['members'] if m['state'] == 'pr-open'), None) if group else None
+            exclusive = (f"{group}: #{own_pr['number']} has its PR open" if own_pr else
+                         exclusive_wait(self.store.path, group, pending[0] if pending else None) if group else None)
+            if exclusive:
+                data['exclusiveWait'] = exclusive
+            else:
+                data.pop('exclusiveWait', None)
             for m in pending:
+                if exclusive:
+                    break                  # another queue of the exclusive group holds it, or goes first
                 launch_in_flight = any(other['state'] == 'launching' for other in data['members'])
                 if pause or waiting or (backoff and (self.clock() < backoff['until'] or launch_in_flight)):
                     break                  # disk/memory/tools/limit wait/back-off/probe gate: keep other members pending

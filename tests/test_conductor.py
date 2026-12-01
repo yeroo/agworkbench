@@ -4318,3 +4318,63 @@ class FrontOverride(unittest.TestCase):
                    dict(number=30, priority='P1', createdAt='2026-01-03', front=2),
                    dict(number=40, priority='P2', createdAt='2026-01-04', front=1)]
         self.assertEqual([40, 30, 20, 10], [m['number'] for m in sorted(members, key=q.admission_key)])
+
+
+class ExclusiveGroup(unittest.TestCase):
+    """The owner's rule (2026-12-01): queues sharing an `exclusiveGroup` run one member at a time between them."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def queue(self, name, members, group='rust'):
+        path = self.dir / f'{name}.linux.json'
+        data = dict(version=1, repo=f'yeroo/{name}', members=members)
+        if group:
+            data['exclusiveGroup'] = group
+        path.write_text(json.dumps(data))
+        return path
+
+    def member(self, n, state, priority='P1', created='2026-12-01T00:00:00Z'):
+        return dict(number=n, state=state, priority=priority, createdAt=created)
+
+    def test_free_group(self):
+        me = self.queue('folksy', [self.member(1, 'pending')])
+        self.queue('docxy', [self.member(2, 'merged'), self.member(3, 'blocked')])
+        self.assertIsNone(q.exclusive_wait(me, 'rust', self.member(1, 'pending')))
+
+    def test_busy_member_elsewhere_holds_the_group(self):
+        me = self.queue('folksy', [self.member(1, 'pending')])
+        for state in ('launching', 'active', 'pr-open'):
+            self.queue('docxy', [self.member(2, state)])
+            self.assertIn('docxy#2', q.exclusive_wait(me, 'rust', self.member(1, 'pending')))
+
+    def test_other_group_or_no_group_is_ignored(self):
+        me = self.queue('folksy', [self.member(1, 'pending')])
+        self.queue('batbus', [self.member(2, 'active')], group=None)
+        self.queue('other', [self.member(3, 'active')], group='kotlin')
+        self.assertIsNone(q.exclusive_wait(me, 'rust', self.member(1, 'pending')))
+
+    def test_better_pending_elsewhere_goes_first_only_while_its_worker_runs(self):
+        best = self.member(1, 'pending', 'P1')
+        me = self.queue('folksy', [best])
+        self.queue('docxy', [self.member(2, 'pending', 'P0')])
+        with patch.object(q.Store, 'running', return_value=True):
+            self.assertIn('docxy#2', q.exclusive_wait(me, 'rust', best))
+        with patch.object(q.Store, 'running', return_value=False):
+            self.assertIsNone(q.exclusive_wait(me, 'rust', best))
+
+    def test_same_priority_older_issue_goes_first(self):
+        mine = self.member(1, 'pending', 'P0', '2026-12-01T10:00:00Z')
+        me = self.queue('folksy', [mine])
+        self.queue('docxy', [self.member(2, 'pending', 'P0', '2026-12-01T09:00:00Z')])
+        with patch.object(q.Store, 'running', return_value=True):
+            self.assertIn('docxy#2', q.exclusive_wait(me, 'rust', mine))
+        self.queue('docxy', [self.member(2, 'pending', 'P0', '2026-12-01T11:00:00Z')])
+        with patch.object(q.Store, 'running', return_value=True):
+            self.assertIsNone(q.exclusive_wait(me, 'rust', mine))
+
+    def test_unreadable_neighbour_is_skipped(self):
+        me = self.queue('folksy', [self.member(1, 'pending')])
+        (self.dir / 'broken.linux.json').write_text('{not json')
+        self.assertIsNone(q.exclusive_wait(me, 'rust', self.member(1, 'pending')))
